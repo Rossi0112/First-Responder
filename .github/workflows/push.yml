@@ -1,0 +1,37 @@
+name: Push-Benachrichtigungen
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Senden
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          npm install firebase-admin@12
+          cat > send.mjs <<'EOF'
+          import admin from 'firebase-admin';
+          admin.initializeApp({credential:admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))});
+          const db=admin.firestore(),now=Date.now(),H=36e5,tk={};
+          (await db.collection('tokens').get()).forEach(d=>tk[d.id]=d.data().token);
+          const o={timeZone:'Europe/Berlin'};
+          const hm=t=>new Date(t).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit',...o});
+          const dm=t=>new Date(t).toLocaleDateString('de-DE',{weekday:'short',day:'2-digit',month:'2-digit',...o});
+          async function push(uid,title,body,tag){const t=tk[uid];if(!t)return;
+           try{await admin.messaging().send({token:t,data:{title,body,tag},webpush:{headers:{Urgency:'high',TTL:'86400'}}})}
+           catch(e){console.log(e.code);if(/not-registered|invalid-argument|invalid-registration/.test(e.code||''))await db.collection('tokens').doc(uid).delete()}}
+          for(const d of (await db.collection('notes').where('ts','>',now-12*H).get()).docs){const n=d.data();if(n.sent)continue;
+           await push(n.uid,'FRS Dienstplan',n.text,'n'+d.id);await d.ref.update({sent:true})}
+          for(const d of (await db.collection('shifts2').where('f','>',now).where('f','<',now+24*H).get()).docs){
+           const s=d.data(),m=(s.f-now)/6e4,txt=s.vehicle+' · '+dm(s.f)+' '+hm(s.f)+'–'+hm(s.t)+' Uhr';
+           if(m<=60&&!s.r1){await push(s.uid,'Dienst beginnt gleich','In '+Math.max(1,Math.round(m))+' Min.: '+txt,'r1'+d.id);await d.ref.update({r1:true,r24:true})}
+           else if(m>60&&!s.r24){await push(s.uid,'Dienst in '+Math.round(m/60)+' Std.',txt,'r24'+d.id);await d.ref.update({r24:true})}}
+          console.log('fertig');
+          EOF
+          node send.mjs
